@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import html
 import io
 import json
 import os
@@ -368,41 +369,73 @@ def curl_bytes(url: str, timeout: int = 25) -> bytes | None:
     return None
 
 
-def fetch_costcojp_product_image(barcode: str) -> Image.Image | None:
-    """costco.co.jp OCC API에서 정확한 상품번호(code)의 대표 상품 사진을 가져온다."""
+def _strip_html(text: str) -> str:
+    s = re.sub(r"<[^>]+>", " ", text or "")
+    s = html.unescape(s).replace("\xa0", " ")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_summary_points(summary_html: str, desc_html: str, max_points: int = 3) -> list[str]:
+    """costco.co.jp 공식 summary/description에서 핵심 특징 2~3줄 추출."""
+    points: list[str] = []
+    # 1) <li> 항목 우선
+    items = re.findall(r"<li[^>]*>(.*?)</li>", summary_html or "", flags=re.S | re.I)
+    for raw in items:
+        clean = _strip_html(raw)
+        if not clean or len(clean) < 4 or len(clean) > 48:
+            continue
+        # 주의사항 문구보다 매력 포인트 우선
+        if any(w in clean for w in ("不可", "ご注意", "使用しないで", "お取り扱い")):
+            continue
+        points.append(clean)
+        if len(points) >= max_points:
+            return points
+
+    # 2) 부족하면 description 첫 문장 보강
+    if not points and desc_html:
+        first_p = re.findall(r"<p[^>]*>(.*?)</p>", desc_html, flags=re.S | re.I)
+        for raw in first_p:
+            clean = _strip_html(raw)
+            if len(clean) >= 10 and "取扱い" not in clean and "注意" not in clean:
+                points.append(clean[:65] + ("…" if len(clean) > 65 else ""))
+                break
+    return points
+
+
+def fetch_costcojp_product_detail(barcode: str) -> dict | None:
+    """costco.co.jp OCC API에서 상품 사진 + 공식 설명 + 평점/리뷰 수를 함께 가져온다."""
     code = str(barcode).strip()
     if not code:
         return None
 
-    img_path = None
+    product = None
     # 1) 상세 조회 우선
     raw = curl_bytes(f"{OCC_DETAIL}{code}?fields=FULL")
     if raw:
         try:
             data = json.loads(raw.decode("utf-8"))
             if str(data.get("code") or "") == code:
-                img_path = next(
-                    (im.get("url") for im in data.get("images", []) if im.get("format") == "product"),
-                    None,
-                )
+                product = data
         except Exception:
             pass
 
     # 2) 검색 폴백 (정확한 code 일치만 허용)
-    if not img_path:
+    if not product:
         raw = curl_bytes(f"{OCC_SEARCH}?query={urllib.parse.quote(code)}&pageSize=5&fields=FULL")
         if raw:
             try:
                 data = json.loads(raw.decode("utf-8"))
-                exact = next((p for p in data.get("products", []) if str(p.get("code")) == code), None)
-                if exact:
-                    img_path = next(
-                        (im.get("url") for im in exact.get("images", []) if im.get("format") == "product"),
-                        None,
-                    )
+                product = next((p for p in data.get("products", []) if str(p.get("code")) == code), None)
             except Exception:
                 pass
 
+    if not product:
+        return None
+
+    img_path = next(
+        (im.get("url") for im in product.get("images", []) if im.get("format") == "product"),
+        None,
+    )
     if not img_path:
         return None
 
@@ -411,12 +444,24 @@ def fetch_costcojp_product_image(barcode: str) -> Image.Image | None:
     if not img_bytes or len(img_bytes) < 1000:
         return None
     try:
-        return Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+        image = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
     except Exception:
         return None
 
+    rating_raw = product.get("averageRating")
+    rating = float(rating_raw) if isinstance(rating_raw, (int, float)) and rating_raw > 0 else None
+    reviews = int(product.get("numberOfReviews") or 0)
+    points = _extract_summary_points(product.get("summary") or "", product.get("description") or "")
 
-def render_single_card(item: dict, product_img: Image.Image, out_path: Path) -> None:
+    return {
+        "image": image,
+        "rating": rating,
+        "reviews": reviews,
+        "points": points,
+    }
+
+
+def render_single_card(item: dict, product_img: Image.Image, out_path: Path, detail: dict | None = None) -> None:
     W, H = 1080, 1080
     img = Image.new("RGB", (W, H), BG_LIGHT)
     d = ImageDraw.Draw(img)
@@ -443,7 +488,15 @@ def render_single_card(item: dict, product_img: Image.Image, out_path: Path) -> 
     if end_date:
         draw_pill(d, bx, by, f"{end_date}まで", f_badge, BG_LIGHT, GRAY, padx=18, pady=10)
 
-    if item.get("bestPrice"):
+    rating = (detail or {}).get("rating")
+    reviews = (detail or {}).get("reviews") or 0
+    if rating and reviews > 0:
+        f_tag = load_font(24, bold=True)
+        rt_txt = f"★ {rating:.1f} ({reviews})"
+        rb = d.textbbox((0, 0), rt_txt, font=f_tag)
+        rw = (rb[2] - rb[0]) + 34
+        draw_pill(d, W - 76 - rw, by + 2, rt_txt, f_tag, AMBER_SOFT, AMBER, padx=17, pady=8)
+    elif item.get("bestPrice"):
         f_tag = load_font(24, bold=True)
         bt = "過去最安"
         bb = d.textbbox((0, 0), bt, font=f_tag)
@@ -507,7 +560,7 @@ def render_single_card(item: dict, product_img: Image.Image, out_path: Path) -> 
     img.save(out_path, format="PNG", optimize=True)
 
 
-def build_single_post(item: dict, state: dict) -> str:
+def build_single_post(item: dict, state: dict, detail: dict | None = None) -> str:
     price = parse_int(item["price"])
     orig = parse_int(item["originalPrice"])
     diff = max(0, orig - price)
@@ -531,12 +584,23 @@ def build_single_post(item: dict, state: dict) -> str:
         hooks[idx % len(hooks)],
         "",
         title,
-        "",
         f"¥{orig:,} → ¥{price:,}（−¥{diff:,}）",
     ]
     meta = [p for p in [f"{end_date}まで" if end_date else "", f"{badge}セール" if badge else ""] if p]
     if meta:
         lines.append("｜".join(meta))
+
+    rating = (detail or {}).get("rating")
+    reviews = (detail or {}).get("reviews") or 0
+    if rating and reviews > 0:
+        lines.append(f"⭐ 公式評価 {rating:.1f}（レビュー{reviews}件）")
+
+    points = (detail or {}).get("points") or []
+    if points:
+        lines.append("")
+        for p in points[:3]:
+            lines.append(f"・{p}")
+
     lines.extend(["", closings[idx % len(closings)], "#コストコ #コストコ割引 #コストコ購入品"])
     text = "\n".join(lines).strip()
     if len(text) > MAX_THREADS_CHARS:
@@ -958,21 +1022,22 @@ def cmd_generate(args: argparse.Namespace) -> None:
         data = json.loads(DEALS_PATH.read_text(encoding="utf-8"))
         recent = set(state.get("posted_single_barcodes", [])) | set(state.get("posted_barcodes", [])[-15:])
         candidates = pick_hotdeals(data.get("deals", []), recent, today, count=10)
-        picked_item = None
-        picked_img = None
-        for cand in candidates:
-            print(f"Fetching product photo for barcode={cand['barcode']} ...")
-            pimg = fetch_costcojp_product_image(cand["barcode"])
-            if pimg is not None:
-                picked_item = cand
-                picked_img = pimg
-                break
-        if picked_item is None or picked_img is None:
+        fetched = []
+        for cand in candidates[:6]:
+            print(f"Fetching product photo & detail for barcode={cand['barcode']} ...")
+            detail = fetch_costcojp_product_detail(cand["barcode"])
+            if detail is not None:
+                # 실제 리뷰 수/평점이 있는 인기 상품 우선 선택
+                pop_score = (detail["reviews"] * 2) + (detail["rating"] or 0) * 3
+                fetched.append((pop_score, cand, detail))
+        if not fetched:
             print("⚠️ No real product photo found for top candidates — falling back to 3-pick hotdeal card")
             mode = "hotdeal"
         else:
-            post_text = build_single_post(picked_item, state)
-            render_single_card(picked_item, picked_img, card_path)
+            fetched.sort(key=lambda x: x[0], reverse=True)
+            _, picked_item, picked_detail = fetched[0]
+            post_text = build_single_post(picked_item, state, detail=picked_detail)
+            render_single_card(picked_item, picked_detail["image"], card_path, detail=picked_detail)
             new_barcodes = []
             new_single_barcode = str(picked_item["barcode"])
             new_tip_id = None
