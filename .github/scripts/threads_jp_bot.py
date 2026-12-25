@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -23,6 +25,13 @@ import urllib.request
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+
+OCC_SEARCH = "https://www.costco.co.jp/rest/v2/japan/products/search"
+OCC_DETAIL = "https://www.costco.co.jp/rest/v2/japan/products/"
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
 
 API_BASE = "https://graph.threads.net/v1.0"
 APP_STORE_JP_URL = "https://apps.apple.com/jp/app/id6785926830"
@@ -343,6 +352,196 @@ def draw_pill(
     draw.rounded_rectangle([x, y, x + w, y + h], radius=h // 2, fill=bg)
     draw.text((x + padx - bbox[0], y + pady - bbox[1]), text, font=font, fill=fg)
     return x + w, y + h
+
+
+def curl_bytes(url: str, timeout: int = 25) -> bytes | None:
+    try:
+        res = subprocess.run(
+            ["curl", "-s", "-L", "--max-time", str(timeout), "-H", f"User-Agent: {UA}", url],
+            capture_output=True,
+            timeout=timeout + 5,
+        )
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+    except Exception:
+        pass
+    return None
+
+
+def fetch_costcojp_product_image(barcode: str) -> Image.Image | None:
+    """costco.co.jp OCC API에서 정확한 상품번호(code)의 대표 상품 사진을 가져온다."""
+    code = str(barcode).strip()
+    if not code:
+        return None
+
+    img_path = None
+    # 1) 상세 조회 우선
+    raw = curl_bytes(f"{OCC_DETAIL}{code}?fields=FULL")
+    if raw:
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if str(data.get("code") or "") == code:
+                img_path = next(
+                    (im.get("url") for im in data.get("images", []) if im.get("format") == "product"),
+                    None,
+                )
+        except Exception:
+            pass
+
+    # 2) 검색 폴백 (정확한 code 일치만 허용)
+    if not img_path:
+        raw = curl_bytes(f"{OCC_SEARCH}?query={urllib.parse.quote(code)}&pageSize=5&fields=FULL")
+        if raw:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                exact = next((p for p in data.get("products", []) if str(p.get("code")) == code), None)
+                if exact:
+                    img_path = next(
+                        (im.get("url") for im in exact.get("images", []) if im.get("format") == "product"),
+                        None,
+                    )
+            except Exception:
+                pass
+
+    if not img_path:
+        return None
+
+    full_url = img_path if img_path.startswith("http") else f"https://www.costco.co.jp{img_path}"
+    img_bytes = curl_bytes(full_url, timeout=30)
+    if not img_bytes or len(img_bytes) < 1000:
+        return None
+    try:
+        return Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    except Exception:
+        return None
+
+
+def render_single_card(item: dict, product_img: Image.Image, out_path: Path) -> None:
+    W, H = 1080, 1080
+    img = Image.new("RGB", (W, H), BG_LIGHT)
+    d = ImageDraw.Draw(img)
+
+    # 메인 흰색 카드
+    d.rounded_rectangle([40, 40, W - 40, H - 84], radius=34, fill=WHITE, outline=LINE, width=2)
+
+    # 상단 배지 줄
+    f_badge = load_font(27, bold=True)
+    rate = (item.get("discountRate") or "").strip()
+    end_date = (item.get("endDate") or "").strip()
+    badge = (item.get("badgeText") or "").strip()
+
+    bx = 76
+    by = 74
+    if rate:
+        bx, _ = draw_pill(d, bx, by, f"{rate} OFF", f_badge, RED, WHITE, padx=22, pady=10)
+        bx += 12
+    if badge:
+        b_bg = BLUE_SOFT if badge == "店頭" else AMBER_SOFT
+        b_fg = BLUE if badge == "店頭" else AMBER
+        bx, _ = draw_pill(d, bx, by, badge, f_badge, b_bg, b_fg, padx=18, pady=10)
+        bx += 12
+    if end_date:
+        draw_pill(d, bx, by, f"{end_date}まで", f_badge, BG_LIGHT, GRAY, padx=18, pady=10)
+
+    if item.get("bestPrice"):
+        f_tag = load_font(24, bold=True)
+        bt = "過去最安"
+        bb = d.textbbox((0, 0), bt, font=f_tag)
+        bw = (bb[2] - bb[0]) + 34
+        draw_pill(d, W - 76 - bw, by + 2, bt, f_tag, NAVY, WHITE, padx=17, pady=8)
+
+    # 상품 실사 영역 (정중앙, 흰 배경 유지)
+    box_x0, box_y0, box_x1, box_y1 = 96, 154, W - 96, 694
+    bw, bh = box_x1 - box_x0, box_y1 - box_y0
+    pw, ph = product_img.size
+    scale = min(bw / max(pw, 1), bh / max(ph, 1))
+    nw, nh = max(1, int(pw * scale)), max(1, int(ph * scale))
+    resized = product_img.resize((nw, nh), Image.LANCZOS)
+    px = box_x0 + (bw - nw) // 2
+    py = box_y0 + (bh - nh) // 2
+    img.paste(resized, (px, py), resized if resized.mode == "RGBA" else None)
+
+    # 구분선
+    d.line([(76, 718), (W - 76, 718)], fill=LINE, width=2)
+
+    # 상품명 (최대 2줄)
+    f_title = load_font(38, bold=True)
+    title_lines = wrap_jp(d, item["title"], f_title, max_w=W - 152, max_lines=2)
+    ty = 742
+    for line in title_lines:
+        d.text((76, ty), line, font=f_title, fill=NAVY)
+        ty += 52
+
+    # 가격 줄
+    price = parse_int(item["price"])
+    orig = parse_int(item["originalPrice"])
+    f_orig = load_font(34, bold=False)
+    f_price = load_font(64, bold=True)
+    f_save = load_font(26, bold=True)
+
+    py = H - 208
+    orig_txt = f"¥{orig:,}"
+    ob = d.textbbox((0, 0), orig_txt, font=f_orig)
+    d.text((76, py + 24), orig_txt, font=f_orig, fill=GRAY)
+    strike_y = py + 24 + ob[1] + (ob[3] - ob[1]) // 2
+    d.line([(74, strike_y), (76 + (ob[2] - ob[0]) + 4, strike_y)], fill=GRAY, width=4)
+
+    ax = 76 + (ob[2] - ob[0]) + 18
+    d.text((ax, py + 22), "→", font=f_orig, fill=GRAY)
+    d.text((ax + 44, py), f"¥{price:,}", font=f_price, fill=RED)
+
+    diff = orig - price
+    if diff > 0:
+        save_txt = f"−¥{diff:,}"
+        sb = d.textbbox((0, 0), save_txt, font=f_save)
+        sw = (sb[2] - sb[0]) + 34
+        draw_pill(d, W - 76 - sw, py + 16, save_txt, f_save, RED_SOFT, RED, padx=17, pady=10)
+
+    # 하단 브랜드 푸터
+    f_foot = load_font(24, bold=True)
+    foot_txt = "コストコ混雑予測＆特価情報アプリ「ココナウ」"
+    fb = d.textbbox((0, 0), foot_txt, font=f_foot)
+    d.text(((W - (fb[2] - fb[0])) / 2, H - 56), foot_txt, font=f_foot, fill=GRAY)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG", optimize=True)
+
+
+def build_single_post(item: dict, state: dict) -> str:
+    price = parse_int(item["price"])
+    orig = parse_int(item["originalPrice"])
+    diff = max(0, orig - price)
+    rate = (item.get("discountRate") or "").strip()
+    end_date = (item.get("endDate") or "").strip()
+    badge = (item.get("badgeText") or "").strip()
+    title = re.sub(r"\s+", " ", item["title"]).strip()
+
+    hooks = [
+        f"【コストコ注目セール🔥 {rate} OFF】",
+        f"【これ安くなってる👀 {rate} OFF】",
+        f"【買い出し前にチェック🛒 {rate} OFF】",
+    ]
+    closings = [
+        "狙ってた方はお早めにどうぞ🙌",
+        "在庫があるうちにチェックしてみてください📝",
+        "買ったことある方、感想教えてください😋",
+    ]
+    idx = state.get("post_count", 0)
+    lines = [
+        hooks[idx % len(hooks)],
+        "",
+        title,
+        "",
+        f"¥{orig:,} → ¥{price:,}（−¥{diff:,}）",
+    ]
+    meta = [p for p in [f"{end_date}まで" if end_date else "", f"{badge}セール" if badge else ""] if p]
+    if meta:
+        lines.append("｜".join(meta))
+    lines.extend(["", closings[idx % len(closings)], "#コストコ #コストコ割引 #コストコ購入品"])
+    text = "\n".join(lines).strip()
+    if len(text) > MAX_THREADS_CHARS:
+        text = text[: MAX_THREADS_CHARS - 1] + "…"
+    return text
 
 
 def render_hotdeal_card(deals: list[dict], today: dt.date, out_path: Path) -> None:
@@ -737,9 +936,14 @@ def publish_thread(
 
 
 def choose_mode(mode_arg: str, today: dt.date) -> str:
-    if mode_arg in ("hotdeal", "tip"):
+    if mode_arg in ("single", "hotdeal", "tip"):
         return mode_arg
-    return "tip" if today.weekday() == 6 else "hotdeal"
+    wd = today.weekday()  # 0=월, 1=화, 2=수, 3=목, 4=금, 5=토, 6=일
+    if wd in (0, 2, 4):
+        return "single"
+    if wd == 6:
+        return "tip"
+    return "hotdeal"
 
 
 def cmd_generate(args: argparse.Namespace) -> None:
@@ -748,6 +952,31 @@ def cmd_generate(args: argparse.Namespace) -> None:
     state = load_state()
     card_path = Path(args.card_out)
 
+    if mode == "single":
+        if not DEALS_PATH.exists():
+            sys.exit(f"Deals file not found: {DEALS_PATH}")
+        data = json.loads(DEALS_PATH.read_text(encoding="utf-8"))
+        recent = set(state.get("posted_single_barcodes", [])) | set(state.get("posted_barcodes", [])[-15:])
+        candidates = pick_hotdeals(data.get("deals", []), recent, today, count=10)
+        picked_item = None
+        picked_img = None
+        for cand in candidates:
+            print(f"Fetching product photo for barcode={cand['barcode']} ...")
+            pimg = fetch_costcojp_product_image(cand["barcode"])
+            if pimg is not None:
+                picked_item = cand
+                picked_img = pimg
+                break
+        if picked_item is None or picked_img is None:
+            print("⚠️ No real product photo found for top candidates — falling back to 3-pick hotdeal card")
+            mode = "hotdeal"
+        else:
+            post_text = build_single_post(picked_item, state)
+            render_single_card(picked_item, picked_img, card_path)
+            new_barcodes = []
+            new_single_barcode = str(picked_item["barcode"])
+            new_tip_id = None
+
     if mode == "hotdeal":
         if not DEALS_PATH.exists():
             sys.exit(f"Deals file not found: {DEALS_PATH}")
@@ -755,12 +984,14 @@ def cmd_generate(args: argparse.Namespace) -> None:
         post_text, picked = build_hotdeal_post(data.get("deals", []), state, today)
         render_hotdeal_card(picked, today, card_path)
         new_barcodes = [str(x["barcode"]) for x in picked]
+        new_single_barcode = None
         new_tip_id = None
-    else:
+    elif mode == "tip":
         tip = pick_tip(state)
         post_text = tip["text"]
         render_tip_card(tip, card_path)
         new_barcodes = []
+        new_single_barcode = None
         new_tip_id = tip["id"]
 
     reply_text = REPLY_TEMPLATES[state.get("post_count", 0) % len(REPLY_TEMPLATES)]
@@ -771,6 +1002,7 @@ def cmd_generate(args: argparse.Namespace) -> None:
         "reply_text": reply_text,
         "card_path": str(card_path),
         "new_barcodes": new_barcodes,
+        "new_single_barcode": new_single_barcode,
         "new_tip_id": new_tip_id,
     }
     if args.payload_out:
@@ -805,6 +1037,10 @@ def cmd_publish(args: argparse.Namespace) -> None:
     state = load_state()
     if payload.get("new_barcodes"):
         state.setdefault("posted_barcodes", []).extend(payload["new_barcodes"])
+    if payload.get("new_single_barcode"):
+        singles = state.setdefault("posted_single_barcodes", [])
+        singles.append(payload["new_single_barcode"])
+        state["posted_single_barcodes"] = singles[-90:]
     if payload.get("new_tip_id"):
         state.setdefault("posted_tips", []).append(payload["new_tip_id"])
     state["post_count"] = state.get("post_count", 0) + 1
@@ -815,7 +1051,7 @@ def cmd_publish(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="CocoNow JP Threads auto-poster (1 image + text)")
-    parser.add_argument("--mode", choices=["auto", "hotdeal", "tip"], default="auto")
+    parser.add_argument("--mode", choices=["auto", "single", "hotdeal", "tip"], default="auto")
     parser.add_argument("--card-out", default=str(DEFAULT_CARD_PATH), help="Output PNG path")
     parser.add_argument("--payload-out", default="", help="Write generated JSON payload to path")
     parser.add_argument("--publish-payload", default="", help="Publish a previously generated payload JSON")
